@@ -3632,11 +3632,30 @@ function getSquareCompletedAt(order = {}) {
   return null;
 }
 
+function recordSquareFetchError(options, stage, error) {
+  if (Array.isArray(options?.fetchErrors)) {
+    const match = String(error?.message || "").match(/status code was not ok: (\d{3})/i);
+    const status = Number(error?.statusCode || error?.status || match?.[1]);
+    options.fetchErrors.push({ stage, status: Number.isInteger(status) && status >= 100 && status <= 599 ? status : null });
+  } else if (options?.strict) {
+    throw error;
+  }
+}
+
+function describeFetchFailures(errors) {
+  const counts = new Map();
+  for (const { stage, status } of errors) {
+    const label = `${stage}${status ? ` (HTTP ${status})` : ""}`;
+    counts.set(label, (counts.get(label) || 0) + 1);
+  }
+  return [...counts.entries()].map(([label, count]) => `${label}: ${count}`).join(", ");
+}
+
 async function fetchSquareOrders(options = {}) {
   try {
     const { ordersApi } = squareClient;
     const { startAt, endAt } = getSquareRange(options);
-    const locations = await getSquareLocations();
+    const locations = await getSquareLocations(options);
     const locationIds = uniqueLocationIds(locations);
     const orders = [];
 
@@ -3671,14 +3690,14 @@ async function fetchSquareOrders(options = {}) {
         } while (cursor);
       } catch (error) {
         console.error(`Error searching Square orders for location ${locationId}:`, error.message);
-        if (options.strict) throw error;
+        recordSquareFetchError(options, "order search", error);
       }
     }
 
     return dedupeOrders(orders);
   } catch (error) {
     console.error("Error fetching Square orders:", error.message);
-    if (options.strict) throw error;
+    recordSquareFetchError(options, "order search", error);
     return [];
   }
 }
@@ -3687,7 +3706,7 @@ async function fetchSquarePayments(options = {}) {
   try {
     const { paymentsApi } = squareClient;
     const { startAt, endAt } = getSquareRange(options);
-    const locations = await getSquareLocations();
+    const locations = await getSquareLocations(options);
     const locationIds = uniqueLocationIds(locations);
     const payments = [];
 
@@ -3714,14 +3733,14 @@ async function fetchSquarePayments(options = {}) {
           `Error fetching Square payments for location ${locationId}:`,
           error.message
         );
-        if (options.strict) throw error;
+        recordSquareFetchError(options, "payment list", error);
       }
     }
 
     return dedupePayments(payments);
   } catch (error) {
     console.error("Error fetching Square payments:", error.message);
-    if (options.strict) throw error;
+    recordSquareFetchError(options, "payment list", error);
     return [];
   }
 }
@@ -3780,14 +3799,14 @@ async function fetchSquarePaymentOrders(payments = null, options = {}) {
           `Error retrieving Square order for payment ${payment.id}:`,
           error.message
         );
-        if (options.strict) throw error;
+        recordSquareFetchError(options, "order retrieval", error);
       }
     }
 
     return orders;
   } catch (error) {
     console.error("Error fetching Square payment orders:", error.message);
-    if (options.strict) throw error;
+    recordSquareFetchError(options, "order retrieval", error);
     return [];
   }
 }
@@ -3822,13 +3841,14 @@ function uniqueLocationIds(locations = []) {
   return Array.from(ids).filter(Boolean);
 }
 
-async function getSquareLocations() {
+async function getSquareLocations(options = {}) {
   try {
     const { locationsApi } = squareClient;
     const response = await locationsApi.listLocations();
     return response.result.locations || [];
   } catch (error) {
     console.error("Error listing Square locations:", error.message);
+    recordSquareFetchError(options, "location list", error);
     return [];
   }
 }
@@ -4525,9 +4545,10 @@ function syncRecentSquareOrders(context = "scheduled sync") {
 
 async function performRecentSquareSync(context) {
   const startedAt = Date.now();
-  const squareOrders = await fetchSquareOrders({ strict: true });
-  const squarePayments = await fetchSquarePayments({ strict: true });
-  const paymentOrders = await fetchSquarePaymentOrders(squarePayments, { strict: true, knownOrderIds: squareOrders.map(order => order.id) });
+  const fetchErrors = [];
+  const squareOrders = await fetchSquareOrders({ fetchErrors });
+  const squarePayments = await fetchSquarePayments({ fetchErrors });
+  const paymentOrders = await fetchSquarePaymentOrders(squarePayments, { fetchErrors, knownOrderIds: squareOrders.map(order => order.id) });
   const employeeNameByOrderId = await buildPaymentEmployeeMap(squarePayments);
   const paidOrderIds = getPaidSquareOrderIds(squarePayments);
   const dedupedOrders = dedupeOrders([...squareOrders, ...paymentOrders]);
@@ -4543,6 +4564,8 @@ async function performRecentSquareSync(context) {
     saved: 0,
     skippedUnpaidOnline: 0,
     unchanged: 0,
+    fetchFailures: fetchErrors.length,
+    fetchErrorSummary: describeFetchFailures(fetchErrors),
     failed: 0,
     storageFallback: 0,
   };
@@ -4577,8 +4600,8 @@ async function performRecentSquareSync(context) {
   }
 
   lastSquareSyncSummary = { ...summary, finishedAt: new Date().toISOString() };
-  if (summary.storageFallback || summary.failed) {
-    throw new Error(`Square sync incomplete: ${summary.failed} failed, ${summary.storageFallback} storage fallback`);
+  if (summary.storageFallback || summary.failed || summary.fetchFailures) {
+    throw new Error(`Square sync incomplete: ${summary.failed} order failures, ${summary.storageFallback} storage fallback, ${summary.fetchFailures} fetch failures${summary.fetchErrorSummary ? ` (${summary.fetchErrorSummary})` : ""}`);
   }
   lastSquareSyncSuccessAt = Date.now();
   lastSquareSyncErrorAt = 0;
@@ -9629,6 +9652,7 @@ module.exports = {
     upsertTicket,
     getStoredActiveTickets,
     loadStoredActiveTickets,
+    ...(IS_TEST_MODE ? { fetchSquareOrders, fetchSquarePayments, fetchSquarePaymentOrders, describeFetchFailures, squareClient } : {}),
     resolveKdsTicketStatus,
     shouldSkipUnpaidOnlineOrder,
     getSuspiciousPickupNameTickets,

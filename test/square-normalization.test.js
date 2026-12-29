@@ -58,6 +58,7 @@ const {
     isKdsLoginConfigured,
     isOwnerLoginConfigured,
     normalizeSquareOrder,
+    fetchSquareOrders, fetchSquarePayments, fetchSquarePaymentOrders, describeFetchFailures, squareClient,
     parseCustomerNameFromNotes,
     resolveCatalogDrinkMenuCategory,
     resolveKdsTicketStatus,
@@ -543,4 +544,39 @@ test("owner report separates drink revenue from non-drink add-on signals", () =>
   assert.equal(report.drinkOrderNonDrinkAttachmentRate, 50);
   assert.equal(report.totalsByName[0].name, "Latte");
   assert.equal(report.totalsByName[0].units, 2);
+});
+
+
+test("automatic Square fetch keeps valid locations when a separate location or payment lookup returns 400", async () => {
+  const errors = [];
+  const goodLocation = process.env.SQUARE_LOCATION_ID;
+  squareClient.locationsApi = { listLocations: async () => ({ result: { locations: [{ id: goodLocation }, { id: "fixture-bad-location" }] } }) };
+  squareClient.ordersApi = {
+    searchOrders: async ({ locationIds }) => {
+      if (locationIds[0] !== goodLocation) throw new Error("Response status code was not ok: 400.");
+      return { result: { orders: [{ id: "valid-order" }] } };
+    },
+    retrieveOrder: async (id) => {
+      if (id === "bad-order") throw new Error("Response status code was not ok: 400.");
+      return { result: { order: { id } } };
+    },
+  };
+  squareClient.paymentsApi = { listPayments: async (...args) => {
+    if (args[4] !== goodLocation) throw new Error("Response status code was not ok: 400.");
+    return { result: { payments: [{ id: "payment-1", orderId: "bad-order" }, { id: "payment-2", orderId: "another-good-order" }, { id: "payment-3", orderId: "valid-order" }] } };
+  } };
+  try {
+    const orders = await fetchSquareOrders({ fetchErrors: errors });
+    const pays = await fetchSquarePayments({ fetchErrors: errors });
+    const paymentOrders = await fetchSquarePaymentOrders(pays, { fetchErrors: errors, knownOrderIds: orders.map(order => order.id) });
+    assert.deepEqual(orders.map(order => order.id), ["valid-order"]);
+    assert.deepEqual(paymentOrders.map(order => order.id), ["another-good-order"]);
+    assert.equal(errors.length, 3);
+    assert.match(describeFetchFailures(errors), /order search \(HTTP 400\): 1/);
+    assert.match(describeFetchFailures(errors), /payment list \(HTTP 400\): 1/);
+    assert.match(describeFetchFailures(errors), /order retrieval \(HTTP 400\): 1/);
+    await assert.rejects(fetchSquareOrders({ strict: true }), /status code was not ok: 400/);
+  } finally {
+    delete squareClient.locationsApi; delete squareClient.ordersApi; delete squareClient.paymentsApi;
+  }
 });
