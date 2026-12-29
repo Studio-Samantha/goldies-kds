@@ -58,6 +58,7 @@ const {
     isKdsLoginConfigured,
     isOwnerLoginConfigured,
     normalizeSquareOrder,
+    isFailedOnlyOrder, listSquarePaymentsPage, getPaidSquareOrderIds,
     fetchSquareOrders, fetchSquarePayments, fetchSquarePaymentOrders, describeFetchFailures, squareClient,
     parseCustomerNameFromNotes,
     resolveCatalogDrinkMenuCategory,
@@ -561,13 +562,17 @@ test("automatic Square fetch keeps valid locations when a separate location or p
       return { result: { order: { id } } };
     },
   };
-  squareClient.paymentsApi = { listPayments: async (...args) => {
-    if (args[4] !== goodLocation) throw new Error("Response status code was not ok: 400.");
-    return { result: { payments: [{ id: "payment-1", orderId: "bad-order" }, { id: "payment-2", orderId: "another-good-order" }, { id: "payment-3", orderId: "valid-order" }] } };
-  } };
+  const request = async (url) => {
+    if (url.searchParams.get("location_id") !== goodLocation) return { ok: false, status: 400 };
+    return { ok: true, json: async () => ({ payments: [
+      { id: "payment-1", order_id: "bad-order", status: "COMPLETED" },
+      { id: "payment-2", order_id: "another-good-order", status: "COMPLETED" },
+      { id: "payment-3", order_id: "valid-order", status: "APPROVED" },
+    ] }) };
+  };
   try {
     const orders = await fetchSquareOrders({ fetchErrors: errors });
-    const pays = await fetchSquarePayments({ fetchErrors: errors });
+    const pays = await fetchSquarePayments({ fetchErrors: errors, request });
     const paymentOrders = await fetchSquarePaymentOrders(pays, { fetchErrors: errors, knownOrderIds: orders.map(order => order.id) });
     assert.deepEqual(orders.map(order => order.id), ["valid-order"]);
     assert.deepEqual(paymentOrders.map(order => order.id), ["another-good-order"]);
@@ -577,6 +582,80 @@ test("automatic Square fetch keeps valid locations when a separate location or p
     assert.match(describeFetchFailures(errors), /order retrieval \(HTTP 400\): 1/);
     await assert.rejects(fetchSquareOrders({ strict: true }), /status code was not ok: 400/);
   } finally {
-    delete squareClient.locationsApi; delete squareClient.ordersApi; delete squareClient.paymentsApi;
+    delete squareClient.locationsApi; delete squareClient.ordersApi;
   }
+});
+
+test("payments use a clean URL, preserve the cursor, and continue after a page of declines", async () => {
+  const seen = [];
+  const cursor = "opaque+value/with=and%&";
+  const request = async (url, init) => {
+    assert.equal(url.pathname, "/v2/payments");
+    assert.equal(init.method, "GET");
+    assert.equal(init.redirect, "error");
+    assert.ok(init.signal);
+    assert.ok(init.headers["Square-Version"]);
+    assert.equal(url.search.includes("&&"), false);
+    assert.equal(url.search.endsWith("&"), false);
+    assert.equal(url.searchParams.get("location_id"), process.env.SQUARE_LOCATION_ID);
+    assert.equal(url.searchParams.get("limit"), "100");
+    assert.equal(url.searchParams.get("sort_order"), "DESC");
+    assert.ok(url.searchParams.has("begin_time") && url.searchParams.has("end_time"));
+    assert.equal(url.searchParams.has("cursor"), seen.length > 0);
+    seen.push(url.searchParams.get("cursor"));
+    if (seen.length === 1) return { ok: true, json: async () => ({
+      payments: Array.from({ length: 100 }, (_, i) => ({ id: "declined-" + i, status: "FAILED" })),
+      cursor,
+    }) };
+    return { ok: true, json: async () => ({ payments: [
+      { id: "paid", order_id: "valid", status: "COMPLETED", team_member_id: "staff", amount_money: { amount: 450 } },
+      { id: "canceled", order_id: "skip", status: "CANCELED" },
+    ] }) };
+  };
+  squareClient.locationsApi = { listLocations: async () => ({ result: { locations: [] } }) };
+  try {
+    const results = await fetchSquarePayments({ strict: true, request });
+    assert.deepEqual(seen, [null, cursor]);
+    assert.equal(results.length, 1);
+    assert.equal(results[0].orderId, "valid");
+    assert.equal(results[0].teamMemberId, "staff");
+    assert.equal(results[0].amountMoney.amount, 450);
+    assert.deepEqual([...getPaidSquareOrderIds(results)], ["valid"]);
+    assert.equal(getPaidSquareOrderIds([{ orderId: "missing" }, { orderId: "pending", status: "PENDING" }]).size, 0);
+    await assert.rejects(fetchSquarePayments({ strict: true, request: async () => ({
+      ok: true, json: async () => ({cursor})
+    }) }), /Repeated Square payment cursor/);
+  } finally {
+    delete squareClient.locationsApi;
+  }
+});
+
+test("the payment reader reports a redacted HTTP error and rejects malformed responses", async () => {
+  const options = { startAt: new Date(0), endAt: new Date(1000), locationId: "fixture", limit: 10 };
+  await assert.rejects(listSquarePaymentsPage(options, async url => {
+    assert.equal(url.searchParams.get("limit"), "10");
+    return { ok: false, status: 400, json: async () => ({ errors: [{ detail: "private fixture" }] }) };
+  }), { message: "Square payment list HTTP 400", statusCode: 400 });
+  for (const bad of [null, [], { errors: [{}] }, { payments: "oops" }, { payments: [{ id: "missing-status" }] }]) {
+    await assert.rejects(listSquarePaymentsPage(options, async () => ({ok: true, json: async () => bad})), /Invalid Square/);
+  }
+});
+
+test("failed-only orders do not inflate owner totals or hide a valid retry", () => {
+  const declined = { type: "CARD", cardDetails: { status: "FAILED" } };
+  const cash = { type: "CASH" };
+  const captured = { type: "CARD", cardDetails: { status: "CAPTURED" } };
+  assert.equal(isFailedOnlyOrder({ tenders: [declined, declined] }), true);
+  assert.equal(isFailedOnlyOrder({ tenders: [{card_details: {status: "VOIDED"}}] }), true);
+  assert.equal(isFailedOnlyOrder({ state: "CANCELED" }), true);
+  for (const tenders of [[], [cash], [declined, captured], [declined, cash], [{ cardDetails: { status: "AUTHORIZED" } }]]) {
+    assert.equal(isFailedOnlyOrder({ tenders }), false);
+  }
+  const orders = [[declined], [declined, cash], [captured]].map((tenders, i) => ({
+    square_order_id: "fixture-" + i, created_at: "2026-01-01T15:00:00Z",
+    raw_order: { tenders, lineItems: [{ name: "Latte", quantity: "1", totalMoney: { amount: 450 } }] },
+  }));
+  const report = buildOwnerDrinkRevenueReport(orders, new Date("2026-01-01"), new Date("2026-01-02"));
+  assert.equal(report.orderCount, 2);
+  assert.equal(report.totalCollectedCents, 900);
 });
