@@ -2443,6 +2443,7 @@ async function fetchRecentMenuPrices() {
   const { data: orders, error } = await supabase
     .from("kds_orders")
     .select("raw_order")
+    .or(ORDER_TENDER_FILTER)
     .gte("created_at", since)
     .order("created_at", { ascending: false })
     .limit(250);
@@ -2453,6 +2454,7 @@ async function fetchRecentMenuPrices() {
   }
 
   for (const order of orders || []) {
+    if (isFailedOnlyOrder(order.raw_order)) continue;
     const lineItems = order.raw_order?.lineItems || order.raw_order?.line_items || [];
     for (const [index, lineItem] of lineItems.entries()) {
       const name = lineItem.name || "";
@@ -2572,12 +2574,27 @@ function isDrinkFlowOnlineOrder(order = {}) {
   );
 }
 
+// A failed attempt is not a sale. Keep cash, pending, and mixed-tender
+// orders eligible, including a successful retry after a card decline.
+function isFailedOnlyOrder(order) {
+  if (!order) return false;
+  if (order.state === "CANCELED") return true;
+  const tenders = order.tenders;
+  return Array.isArray(tenders) && tenders.length > 0 && tenders.every((tender) =>
+    ["FAILED", "VOIDED"].includes(tender?.cardDetails?.status ?? tender?.card_details?.status)
+  );
+}
+
+function isFailedPayment(payment) {
+  return ["FAILED", "CANCELED"].includes(payment?.status);
+}
+
 function getPaidSquareOrderIds(payments = []) {
   return new Set(
     (payments || [])
       .filter((payment) => {
         const status = String(payment.status || "").toUpperCase();
-        return !status || ["APPROVED", "COMPLETED"].includes(status);
+        return ["APPROVED", "COMPLETED"].includes(status);
       })
       .map((payment) => String(payment.orderId || payment.order_id || "").trim())
       .filter(Boolean)
@@ -3702,9 +3719,52 @@ async function fetchSquareOrders(options = {}) {
   }
 }
 
+// The legacy SDK serializes omitted payment filters as empty "&" segments.
+// Send only actual filters and encode the opaque pagination cursor once.
+async function listSquarePaymentsPage({ startAt, endAt, locationId, cursor, limit = 100 }, request = fetch) {
+  const url = new URL("/v2/payments", getSquareRestBaseUrl());
+  url.searchParams.set("begin_time", startAt.toISOString());
+  url.searchParams.set("end_time", endAt.toISOString());
+  url.searchParams.set("sort_order", "DESC");
+  if (cursor) url.searchParams.set("cursor", cursor);
+  url.searchParams.set("location_id", locationId);
+  url.searchParams.set("limit", String(limit));
+
+  const response = await request(url, {
+    method: "GET",
+    headers: {
+      Authorization: "Bearer " + SQUARE_ACCESS_TOKEN,
+      "Square-Version": SQUARE_API_VERSION,
+    },
+    redirect: "error",
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!response.ok) {
+    const error = new Error("Square payment list HTTP " + response.status);
+    error.statusCode = response.status;
+    throw error;
+  }
+  const data = await response.json();
+  if (!data || typeof data !== "object" || Array.isArray(data) || data.errors?.length ||
+      (data.payments != null && !Array.isArray(data.payments)) ||
+      (data.cursor != null && typeof data.cursor !== "string")) {
+    throw new Error("Invalid Square payment list response");
+  }
+  return {
+    cursor: data.cursor,
+    payments: (data.payments || []).map((p) => {
+      if (!p?.id || !p.status) throw new Error("Invalid Square payment record");
+      return {
+        id: p.id, orderId: p.order_id, locationId: p.location_id, status: p.status,
+        teamMemberId: p.team_member_id, employeeId: p.employee_id,
+        createdAt: p.created_at, amountMoney: p.amount_money,
+      };
+    }),
+  };
+}
+
 async function fetchSquarePayments(options = {}) {
   try {
-    const { paymentsApi } = squareClient;
     const { startAt, endAt } = getSquareRange(options);
     const locations = await getSquareLocations(options);
     const locationIds = uniqueLocationIds(locations);
@@ -3712,21 +3772,16 @@ async function fetchSquarePayments(options = {}) {
 
     for (const locationId of locationIds) {
       let cursor;
+      const seenCursors = new Set();
       try {
         do {
-          const response = await paymentsApi.listPayments(
-            startAt.toISOString(),
-            endAt.toISOString(),
-            "DESC",
-            cursor,
-            locationId,
-            undefined,
-            undefined,
-            undefined,
-            100
+          const page = await listSquarePaymentsPage(
+            { startAt, endAt, locationId, cursor }, options.request
           );
-          payments.push(...(response.result.payments || []));
-          cursor = response.result.cursor;
+          payments.push(...page.payments);
+          cursor = page.cursor;
+          if (cursor && seenCursors.has(cursor)) throw new Error("Repeated Square payment cursor");
+          if (cursor) seenCursors.add(cursor);
         } while (cursor);
       } catch (error) {
         console.error(
@@ -3737,7 +3792,7 @@ async function fetchSquarePayments(options = {}) {
       }
     }
 
-    return dedupePayments(payments);
+    return dedupePayments(payments).filter((payment) => !isFailedPayment(payment));
   } catch (error) {
     console.error("Error fetching Square payments:", error.message);
     recordSquareFetchError(options, "payment list", error);
@@ -4558,6 +4613,8 @@ async function performRecentSquareSync(context) {
     finishedAt: null,
     fetchedOrders: squareOrders.length,
     fetchedPaymentOrders: paymentOrders.length,
+    eligiblePayments: squarePayments.length,
+    skippedFailedOrders: 0,
     dedupedOrders: dedupedOrders.length,
     created: 0,
     updated: 0,
@@ -4572,6 +4629,10 @@ async function performRecentSquareSync(context) {
 
   for (const order of dedupedOrders) {
     try {
+      if (isFailedOnlyOrder(order)) {
+        summary.skippedFailedOrders += 1;
+        continue;
+      }
       if (shouldSkipUnpaidOnlineOrder(order, paidOrderIds)) {
         summary.skippedUnpaidOnline += 1;
         continue;
@@ -4641,24 +4702,42 @@ function getStoredActiveTickets() {
   return activeTicketReadGate(loadStoredActiveTickets);
 }
 
-async function loadStoredActiveTickets() {
-  if (!supabase) return getLocalActiveTickets();
+// Filter common single-card declines at the database, before pagination.
+// Keep rows without card data and all split tenders for the full JS check.
+const ORDER_TENDER_FILTER = [
+  "raw_order->tenders->0->cardDetails->>status.is.null",
+  "raw_order->tenders->0->cardDetails->>status.not.in.(FAILED,VOIDED)",
+  "raw_order->tenders->1.not.is.null",
+].join(",");
+const TICKET_COLUMNS = "square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order";
 
-  const activeStart = getRangeStart("today");
+async function readStoredOrders(columns, start, end, statuses) {
   const orders = [];
   const pageSize = 400;
+  const seen = new Set();
   for (let offset = 0; ; offset += pageSize) {
-    const { data, error } = await supabase.from("kds_orders")
-      .select("square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order")
-      .gte("created_at", activeStart.toISOString())
-      .in("status", ["new", "making", "ready"])
+    let query = supabase.from("kds_orders").select(columns)
+      .gte("created_at", start.toISOString()).or(ORDER_TENDER_FILTER);
+    if (end) query = query.lte("created_at", end.toISOString());
+    if (statuses) query = query.in("status", statuses);
+    const { data, error } = await query
       .order("created_at", { ascending: false }).order("square_order_id", { ascending: true })
       .range(offset, offset + pageSize - 1);
     if (error) throw error;
-    orders.push(...(data || []));
+    for (const row of data || []) {
+      if (isFailedOnlyOrder(row.raw_order) || seen.has(row.square_order_id)) continue;
+      seen.add(row.square_order_id);
+      orders.push(row);
+    }
     if (!data || data.length < pageSize) break;
   }
+  return orders;
+}
 
+async function loadStoredActiveTickets() {
+  if (!supabase) return getLocalActiveTickets();
+
+  const orders = await readStoredOrders(TICKET_COLUMNS, getRangeStart("today"), null, ["new", "making", "ready"]);
   if (!orders.length) {
     lastKnownActiveTickets = [];
     lastKnownActiveTicketsAt = Date.now();
@@ -4666,17 +4745,7 @@ async function loadStoredActiveTickets() {
   }
 
   const orderIds = orders.map((order) => order.square_order_id);
-  const items = [];
-  for (let i = 0; i < orderIds.length; i += 40) {
-    for (let offset = 0; ; offset += pageSize) {
-      const { data, error } = await supabase.from("kds_order_items").select("*")
-        .in("order_id", orderIds.slice(i, i + 40)).order("id", { ascending: true })
-        .range(offset, offset + pageSize - 1);
-      if (error) throw error;
-      items.push(...(data || []));
-      if (!data || data.length < pageSize) break;
-    }
-  }
+  const items = await fetchOrderItemsByOrderIds(orderIds);
 
   const itemsByOrderId = new Map();
   for (const item of items || []) {
@@ -4968,6 +5037,7 @@ async function getCompletedTicketsToday() {
     .from("kds_orders")
     .select("square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order")
     .in("status", ["completed", "done"])
+    .or(ORDER_TENDER_FILTER)
     .order("updated_at", { ascending: false });
 
   if (error) {
@@ -4980,6 +5050,7 @@ async function getCompletedTicketsToday() {
   }));
 
   const todaysOrders = normalizedOrders.filter((order) => {
+    if (isFailedOnlyOrder(order.raw_order)) return false;
     const completedTime = new Date(order.completed_at || order.updated_at || order.created_at).getTime();
     return completedTime >= start.getTime() && completedTime <= end.getTime();
   });
@@ -4987,13 +5058,7 @@ async function getCompletedTicketsToday() {
   const orderIds = todaysOrders.map((order) => order.square_order_id);
   if (!orderIds.length) return [];
 
-  const { data: items, error: itemsError } = await supabase
-    .from("kds_order_items")
-    .select("*")
-    .in("order_id", orderIds)
-    .order("id", { ascending: true });
-
-  if (itemsError) throw itemsError;
+  const items = await fetchOrderItemsByOrderIds(orderIds);
 
   const itemsByOrderId = new Map();
   for (const item of items || []) {
@@ -5305,24 +5370,9 @@ async function getTicketsForDay(dateString) {
 
   await trySyncRecentSquareOrders("report refresh");
 
-  const { data: orders, error } = await supabase
-    .from("kds_orders")
-    .select("square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order")
-    .gte("created_at", range.start.toISOString())
-    .lte("created_at", range.end.toISOString())
-    .order("created_at", { ascending: false });
-
-  if (error) throw error;
+  const orders = await readStoredOrders(TICKET_COLUMNS, range.start, range.end);
   if (!orders.length) return [];
-
-  const orderIds = orders.map((order) => order.square_order_id);
-  const { data: items, error: itemsError } = await supabase
-    .from("kds_order_items")
-    .select("*")
-    .in("order_id", orderIds)
-    .order("id", { ascending: true });
-
-  if (itemsError) throw itemsError;
+  const items = await fetchOrderItemsByOrderIds(orders.map((order) => order.square_order_id));
 
   const itemsByOrderId = new Map();
   for (const item of items || []) {
@@ -5347,13 +5397,7 @@ async function getDrinkReport(range = "today") {
   const end = getRangeEnd(range);
   const selectColumns = "square_order_id, created_at, updated_at, raw_order";
 
-  const { data, error: orderError } = await supabase
-    .from("kds_orders")
-    .select(selectColumns)
-    .gte("created_at", start.toISOString())
-    .lte("created_at", end.toISOString());
-
-  if (orderError) throw orderError;
+  const data = await readStoredOrders(selectColumns, start, end);
 
   const orders = (data || []).map((order) => ({
     ...order,
@@ -5368,11 +5412,15 @@ async function getDrinkReport(range = "today") {
   );
   const items = await fetchOrderItemsByOrderIds(orderIds, "*", new Map(orders.map((order) => [order.square_order_id, order.raw_order])));
 
+  const itemsByOrder = new Map();
+  for (const item of items) {
+    if (!itemsByOrder.has(item.order_id)) itemsByOrder.set(item.order_id, []);
+    itemsByOrder.get(item.order_id).push(item);
+  }
   const reportTickets = orderIds.map((orderId) => ({
     id: orderId,
     createdAt: orderDateById.get(orderId),
-    items: (items || [])
-      .filter((item) => item.order_id === orderId)
+    items: (itemsByOrder.get(orderId) || [])
       .map((item) => ({
         name: item.name,
         qty: item.quantity,
@@ -5387,20 +5435,26 @@ async function getDrinkReport(range = "today") {
 async function fetchOrderItemsByOrderIds(orderIds = [], columns = "*", rawOrderById = new Map()) {
   if (!supabase || !orderIds.length) return [];
 
-  const chunkSize = 100;
+  const chunkSize = 40;
+  const pageSize = 400;
   const collected = [];
 
   for (let i = 0; i < orderIds.length; i += chunkSize) {
     const chunk = orderIds.slice(i, i + chunkSize);
-    const { data, error } = await supabase
-      .from("kds_order_items")
-      .select(columns)
-      .in("order_id", chunk);
-
-    if (error) throw error;
-    collected.push(...(data || []).map((item) =>
-      restoreRetailItemIdentity(item, rawOrderById.get(item.order_id) || {})
-    ));
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase
+        .from("kds_order_items")
+        .select(columns)
+        .in("order_id", chunk)
+        .order("id", { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      for (const item of data || []) {
+        collected.push(rawOrderById.has(item.order_id)
+          ? restoreRetailItemIdentity(item, rawOrderById.get(item.order_id) || {}) : item);
+      }
+      if (!data || data.length < pageSize) break;
+    }
   }
 
   return collected;
@@ -5527,13 +5581,7 @@ async function getDrinkMakingTimeReport(range = "today") {
     };
   }
 
-  const { data: orders, error: orderError } = await supabase
-    .from("kds_orders")
-    .select("square_order_id, raw_order, status, updated_at")
-    .gte("created_at", start.toISOString())
-    .lte("created_at", end.toISOString());
-
-  if (orderError) throw orderError;
+  const orders = await readStoredOrders("square_order_id, raw_order, status, updated_at", start, end);
   if (!orders?.length) {
     return {
       averageSeconds: 0,
@@ -5655,6 +5703,7 @@ function buildOwnerDrinkRevenueReport(orders = [], start, end) {
 
   for (const order of orders || []) {
     const rawOrder = order.raw_order || {};
+    if (isFailedOnlyOrder(rawOrder)) continue;
     const lineItems = rawOrder.lineItems || rawOrder.line_items || [];
     let orderHasDrink = false;
     let orderHasNonDrink = false;
@@ -5861,13 +5910,9 @@ async function getOwnerDrinkRevenueReport(range = "today") {
 
   await trySyncRecentSquareOrders("report refresh");
 
-  const { data: orders, error } = await supabase
-    .from("kds_orders")
-    .select("square_order_id, order_number, customer_name, created_at, raw_order")
-    .gte("created_at", start.toISOString())
-    .lte("created_at", end.toISOString());
-
-  if (error) throw error;
+  const orders = await readStoredOrders(
+    "square_order_id, order_number, customer_name, created_at, raw_order", start, end
+  );
 
   return {
     ...buildOwnerDrinkRevenueReport(orders || [], start, end),
@@ -5892,13 +5937,9 @@ async function getOwnerDrinkRevenueReportForDay(dateString = getLocalDateKey()) 
 
   await trySyncRecentSquareOrders("report refresh");
 
-  const { data: orders, error } = await supabase
-    .from("kds_orders")
-    .select("square_order_id, order_number, customer_name, created_at, raw_order")
-    .gte("created_at", range.start.toISOString())
-    .lte("created_at", range.end.toISOString());
-
-  if (error) throw error;
+  const orders = await readStoredOrders(
+    "square_order_id, order_number, customer_name, created_at, raw_order", range.start, range.end
+  );
 
   return buildOwnerDrinkRevenueReport(orders || [], range.start, range.end);
 }
@@ -9198,6 +9239,7 @@ app.post("/api/square-sync", requireKdsAuth, async (req, res) => {
 
     for (const order of dedupedOrders) {
       try {
+        if (isFailedOnlyOrder(order)) continue;
         if (shouldSkipUnpaidOnlineOrder(order, paidOrderIds)) {
           summary.skippedUnpaidOnline += 1;
           continue;
@@ -9290,23 +9332,14 @@ app.get("/api/square-debug", requireKdsAuth, async (req, res) => {
     const now = new Date();
     const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const locations = await getSquareLocations();
-    const { paymentsApi } = squareClient;
     const payments = [];
 
     for (const locationId of uniqueLocationIds(locations)) {
       try {
-        const paymentResponse = await paymentsApi.listPayments(
-          yesterday.toISOString(),
-          now.toISOString(),
-          "DESC",
-          undefined,
-          locationId,
-          undefined,
-          undefined,
-          undefined,
-          10
-        );
-        payments.push(...(paymentResponse.result.payments || []));
+        const page = await listSquarePaymentsPage({
+          startAt: yesterday, endAt: now, locationId, limit: 10,
+        });
+        payments.push(...page.payments);
       } catch (error) {
         console.error(
           `Square debug payment fetch failed for location ${locationId}:`,
@@ -9495,6 +9528,7 @@ app.post("/api/square-webhook", async (req, res) => {
         const order = orderResponse.result.order;
 
         if (order) {
+          if (isFailedOnlyOrder(order)) return res.status(200).json({ ok: true });
           if (isDrinkFlowOnlineOrder(order) && !paymentConfirmed) {
             console.log(`Skipped unpaid online order webhook: ${order.id}`);
             return res.status(200).json({
@@ -9652,7 +9686,7 @@ module.exports = {
     upsertTicket,
     getStoredActiveTickets,
     loadStoredActiveTickets,
-    ...(IS_TEST_MODE ? { fetchSquareOrders, fetchSquarePayments, fetchSquarePaymentOrders, describeFetchFailures, squareClient } : {}),
+    ...(IS_TEST_MODE ? { readStoredOrders, listSquarePaymentsPage, isFailedOnlyOrder, getPaidSquareOrderIds, fetchSquareOrders, fetchSquarePayments, fetchSquarePaymentOrders, describeFetchFailures, squareClient } : {}),
     resolveKdsTicketStatus,
     shouldSkipUnpaidOnlineOrder,
     getSuspiciousPickupNameTickets,
