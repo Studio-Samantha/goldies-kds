@@ -3,6 +3,8 @@ process.env.TZ = process.env.KDS_TIME_ZONE || process.env.TZ || "America/Chicago
 const express = require("express");
 const cors = require("cors");
 const crypto = require("crypto");
+const { isDeepStrictEqual } = require("node:util");
+const { createSyncGate, createOrderFingerprintCache, createReadGate } = require("./square-sync-guard");
 const ExcelJS = require("exceljs");
 const fs = require("fs");
 const nodemailer = require("nodemailer");
@@ -63,8 +65,8 @@ const VALID_DINING_OPTIONS = new Set([
   "For here",
   "To go",
 ]);
-const SQUARE_SYNC_INTERVAL_MS = 30 * 1000;
-const SQUARE_SYNC_TIMEOUT_MS = Number(process.env.SQUARE_SYNC_TIMEOUT_MS || 4500);
+const SQUARE_SYNC_INTERVAL_MS = 60 * 1000;
+const SQUARE_SYNC_RETRY_MS = 120 * 1000;
 const SQUARE_BACKFILL_MAX_LOOKBACK_DAYS = 7;
 const SQUARE_HEALTH_CHECK_INTERVAL_MS = 30 * 1000;
 const SQUARE_HEALTH_ALERT_COOLDOWN_MS = 15 * 60 * 1000;
@@ -1578,7 +1580,9 @@ app.use(
 );
 app.use(express.json());
 
-let lastSquareSyncAt = 0;
+const squareSyncGate = createSyncGate({ intervalMs: SQUARE_SYNC_INTERVAL_MS, failureBackoffMs: SQUARE_SYNC_RETRY_MS });
+const squareOrderFingerprints = createOrderFingerprintCache({ maxEntries: 10000, ttlMs: 30 * 60 * 1000 });
+const activeTicketReadGate = createReadGate({ ttlMs: 2000 });
 let lastSquareSyncSuccessAt = 0;
 let lastSquareSyncErrorAt = 0;
 let lastSquareSyncError = "";
@@ -3667,12 +3671,14 @@ async function fetchSquareOrders(options = {}) {
         } while (cursor);
       } catch (error) {
         console.error(`Error searching Square orders for location ${locationId}:`, error.message);
+        if (options.strict) throw error;
       }
     }
 
     return dedupeOrders(orders);
   } catch (error) {
     console.error("Error fetching Square orders:", error.message);
+    if (options.strict) throw error;
     return [];
   }
 }
@@ -3708,12 +3714,14 @@ async function fetchSquarePayments(options = {}) {
           `Error fetching Square payments for location ${locationId}:`,
           error.message
         );
+        if (options.strict) throw error;
       }
     }
 
     return dedupePayments(payments);
   } catch (error) {
     console.error("Error fetching Square payments:", error.message);
+    if (options.strict) throw error;
     return [];
   }
 }
@@ -3751,14 +3759,16 @@ async function buildPaymentEmployeeMap(payments = []) {
   return employeeMap;
 }
 
-async function fetchSquarePaymentOrders(payments = null) {
+async function fetchSquarePaymentOrders(payments = null, options = {}) {
   try {
     const { ordersApi } = squareClient;
     const paymentList = payments || (await fetchSquarePayments());
     const orders = [];
+    const seenOrderIds = new Set(options.knownOrderIds || []);
 
     for (const payment of paymentList) {
-      if (!payment.orderId) continue;
+      if (!payment.orderId || seenOrderIds.has(payment.orderId)) continue;
+      seenOrderIds.add(payment.orderId);
 
       try {
         const orderResponse = await ordersApi.retrieveOrder(payment.orderId);
@@ -3770,12 +3780,14 @@ async function fetchSquarePaymentOrders(payments = null) {
           `Error retrieving Square order for payment ${payment.id}:`,
           error.message
         );
+        if (options.strict) throw error;
       }
     }
 
     return orders;
   } catch (error) {
     console.error("Error fetching Square payment orders:", error.message);
+    if (options.strict) throw error;
     return [];
   }
 }
@@ -4364,7 +4376,7 @@ async function upsertTicket(ticket, rawOrder = null, options = {}) {
   try {
     const { data: existingOrder, error: existingError } = await supabase
       .from("kds_orders")
-      .select("status, customer_name, completed_at, raw_order, updated_at")
+      .select("status, customer_name, completed_at, raw_order, updated_at, order_number, created_at, source, dining_option, square_state")
       .eq("square_order_id", ticket.id)
       .maybeSingle();
 
@@ -4379,8 +4391,7 @@ async function upsertTicket(ticket, rawOrder = null, options = {}) {
       ? getSquareCompletedAt(rawOrder) || existingOrder?.completed_at || new Date().toISOString()
       : null;
 
-    const { error: orderError } = await supabase.from("kds_orders").upsert(
-      {
+    const orderRow = {
         square_order_id: ticket.id,
         order_number: ticket.orderNumber,
         customer_name: ticket.customerName || existingOrder?.customer_name || null,
@@ -4413,9 +4424,30 @@ async function upsertTicket(ticket, rawOrder = null, options = {}) {
             })
           : existingOrder?.raw_order || null,
         updated_at: existingOrder?.updated_at || new Date().toISOString(),
-      },
-      { onConflict: "square_order_id" }
-    );
+    };
+    const itemRows = ticket.items.map((item) => ({
+      order_id: ticket.id,
+      square_line_item_uid: item.id || null,
+      name: item.name || "Unnamed item",
+      quantity: Number(item.qty || 1),
+      modifiers: item.modifiers || [],
+      note: item.note || "",
+      category: getItemDrinkCategory(item),
+    }));
+    // Only skip if both the complete order and its stored items match. A previous
+    // interrupted delete/insert must be repaired, not mistaken for a successful sync.
+    if (options.skipUnchanged && existingOrder && orderFieldsMatch(existingOrder, orderRow)) {
+      const { data: existingItems, error: itemsReadError } = await supabase
+        .from("kds_order_items")
+        .select("order_id, square_line_item_uid, name, quantity, modifiers, note, category")
+        .eq("order_id", ticket.id)
+        .order("id", { ascending: true });
+      if (itemsReadError) throw itemsReadError;
+      if (isDeepStrictEqual(existingItems || [], itemRows)) {
+        return { ...ticket, status, syncAction: "unchanged" };
+      }
+    }
+    const { error: orderError } = await supabase.from("kds_orders").upsert(orderRow, { onConflict: "square_order_id" });
 
     if (orderError) throw orderError;
 
@@ -4427,17 +4459,7 @@ async function upsertTicket(ticket, rawOrder = null, options = {}) {
     if (deleteError) throw deleteError;
 
     if (ticket.items.length) {
-      const { error: itemsError } = await supabase.from("kds_order_items").insert(
-        ticket.items.map((item) => ({
-          order_id: ticket.id,
-          square_line_item_uid: item.id || null,
-          name: item.name || "Unnamed item",
-          quantity: Number(item.qty || 1),
-          modifiers: item.modifiers || [],
-          note: item.note || "",
-          category: getItemDrinkCategory(item),
-        }))
-      );
+      const { error: itemsError } = await supabase.from("kds_order_items").insert(itemRows);
 
       if (itemsError) throw itemsError;
     }
@@ -4458,6 +4480,13 @@ async function upsertTicket(ticket, rawOrder = null, options = {}) {
       storageFallback: true,
     };
   }
+}
+
+function orderFieldsMatch(existing, desired) {
+  const normalize = (key, value) => ["created_at", "completed_at", "updated_at"].includes(key) && value
+    ? new Date(value).toISOString() : value;
+  return Object.keys(desired).filter((key) => key !== "square_order_id").every((key) =>
+    isDeepStrictEqual(normalize(key, existing[key]), normalize(key, desired[key])));
 }
 
 function resolveKdsTicketStatus(existingOrder, ticket, options = {}) {
@@ -4481,15 +4510,24 @@ function resolveKdsTicketStatus(existingOrder, ticket, options = {}) {
   return squareStatus;
 }
 
-async function syncRecentSquareOrders(context = "scheduled sync") {
-  const now = Date.now();
-  if (now - lastSquareSyncAt < SQUARE_SYNC_INTERVAL_MS) return;
+function syncRecentSquareOrders(context = "scheduled sync") {
+  return squareSyncGate.runAuto(async () => {
+    try {
+      return await performRecentSquareSync(context);
+    } catch (error) {
+      lastSquareSyncError = error.message || "Unknown Square sync error";
+      lastSquareSyncErrorAt = Date.now();
+      console.error(`Square sync failed during ${context}; serving stored tickets:`, lastSquareSyncError);
+      throw error;
+    }
+  });
+}
 
-  lastSquareSyncAt = now;
+async function performRecentSquareSync(context) {
   const startedAt = Date.now();
-  const squareOrders = await fetchSquareOrders();
-  const squarePayments = await fetchSquarePayments();
-  const paymentOrders = await fetchSquarePaymentOrders(squarePayments);
+  const squareOrders = await fetchSquareOrders({ strict: true });
+  const squarePayments = await fetchSquarePayments({ strict: true });
+  const paymentOrders = await fetchSquarePaymentOrders(squarePayments, { strict: true, knownOrderIds: squareOrders.map(order => order.id) });
   const employeeNameByOrderId = await buildPaymentEmployeeMap(squarePayments);
   const paidOrderIds = getPaidSquareOrderIds(squarePayments);
   const dedupedOrders = dedupeOrders([...squareOrders, ...paymentOrders]);
@@ -4504,6 +4542,7 @@ async function syncRecentSquareOrders(context = "scheduled sync") {
     updated: 0,
     saved: 0,
     skippedUnpaidOnline: 0,
+    unchanged: 0,
     failed: 0,
     storageFallback: 0,
   };
@@ -4514,11 +4553,19 @@ async function syncRecentSquareOrders(context = "scheduled sync") {
         summary.skippedUnpaidOnline += 1;
         continue;
       }
-      const ticket = await normalizeSquareOrder(order, employeeNameByOrderId.get(order.id) || null);
-      const savedTicket = await upsertTicket(ticket, order);
-      summary.saved += 1;
+      const employee = employeeNameByOrderId.get(order.id) || null;
+      const fingerprint = squareOrderFingerprints.fingerprint(order, employee);
+      if (squareOrderFingerprints.matches(order.id, fingerprint)) {
+        summary.unchanged += 1;
+        continue;
+      }
+      const ticket = await normalizeSquareOrder(order, employee);
+      const savedTicket = await upsertTicket(ticket, order, { skipUnchanged: true });
+      if (savedTicket?.syncAction === "unchanged") summary.unchanged += 1;
+      else summary.saved += 1;
       if (savedTicket?.syncAction === "created") summary.created += 1;
       if (savedTicket?.syncAction === "updated") summary.updated += 1;
+      if (supabase && !savedTicket?.storageFallback) squareOrderFingerprints.record(order.id, fingerprint);
       if (savedTicket?.storageFallback) {
         summary.storageFallback += 1;
         markStorageFallbackActive(null, "Square sync");
@@ -4529,38 +4576,21 @@ async function syncRecentSquareOrders(context = "scheduled sync") {
     }
   }
 
+  lastSquareSyncSummary = { ...summary, finishedAt: new Date().toISOString() };
+  if (summary.storageFallback || summary.failed) {
+    throw new Error(`Square sync incomplete: ${summary.failed} failed, ${summary.storageFallback} storage fallback`);
+  }
   lastSquareSyncSuccessAt = Date.now();
   lastSquareSyncErrorAt = 0;
   lastSquareSyncError = "";
-  lastSquareSyncSummary = {
-    ...summary,
-    finishedAt: new Date(lastSquareSyncSuccessAt).toISOString(),
-  };
-
-  if (summary.storageFallback === 0 && summary.failed === 0) {
-    storageFallbackActive = false;
-    storageFallbackLastError = "";
-  }
+  storageFallbackActive = false;
+  storageFallbackLastError = "";
 }
 
 async function trySyncRecentSquareOrders(context = "ticket request") {
-  try {
-    await Promise.race([
-      syncRecentSquareOrders(context),
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error(`Square sync timed out after ${SQUARE_SYNC_TIMEOUT_MS}ms`)),
-          SQUARE_SYNC_TIMEOUT_MS
-        )
-      ),
-    ]);
-    return true;
-  } catch (error) {
-    lastSquareSyncError = error.message || "Unknown Square sync error";
-    lastSquareSyncErrorAt = Date.now();
-    console.error(`Square sync failed during ${context}; serving stored tickets:`, lastSquareSyncError);
-    return false;
-  }
+  // Starting a refresh must not delay a ticket read or release the in-flight lock.
+  syncRecentSquareOrders(context).catch(() => { /* failure recorded once by the running job */ });
+  return true;
 }
 
 async function getActiveTickets() {
@@ -4584,18 +4614,27 @@ async function getActiveTickets() {
   }
 }
 
-async function getStoredActiveTickets() {
+function getStoredActiveTickets() {
+  return activeTicketReadGate(loadStoredActiveTickets);
+}
+
+async function loadStoredActiveTickets() {
   if (!supabase) return getLocalActiveTickets();
 
   const activeStart = getRangeStart("today");
-  const { data: orders, error: orderError } = await supabase
-    .from("kds_orders")
-    .select("square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order")
-    .gte("created_at", activeStart.toISOString())
-    .in("status", ["new", "making", "ready"])
-    .order("created_at", { ascending: false });
-
-  if (orderError) throw orderError;
+  const orders = [];
+  const pageSize = 400;
+  for (let offset = 0; ; offset += pageSize) {
+    const { data, error } = await supabase.from("kds_orders")
+      .select("square_order_id, order_number, customer_name, created_at, updated_at, source, status, dining_option, raw_order")
+      .gte("created_at", activeStart.toISOString())
+      .in("status", ["new", "making", "ready"])
+      .order("created_at", { ascending: false }).order("square_order_id", { ascending: true })
+      .range(offset, offset + pageSize - 1);
+    if (error) throw error;
+    orders.push(...(data || []));
+    if (!data || data.length < pageSize) break;
+  }
 
   if (!orders.length) {
     lastKnownActiveTickets = [];
@@ -4604,13 +4643,17 @@ async function getStoredActiveTickets() {
   }
 
   const orderIds = orders.map((order) => order.square_order_id);
-  const { data: items, error: itemsError } = await supabase
-    .from("kds_order_items")
-    .select("*")
-    .in("order_id", orderIds)
-    .order("id", { ascending: true });
-
-  if (itemsError) throw itemsError;
+  const items = [];
+  for (let i = 0; i < orderIds.length; i += 40) {
+    for (let offset = 0; ; offset += pageSize) {
+      const { data, error } = await supabase.from("kds_order_items").select("*")
+        .in("order_id", orderIds.slice(i, i + 40)).order("id", { ascending: true })
+        .range(offset, offset + pageSize - 1);
+      if (error) throw error;
+      items.push(...(data || []));
+      if (!data || data.length < pageSize) break;
+    }
+  }
 
   const itemsByOrderId = new Map();
   for (const item of items || []) {
@@ -5237,7 +5280,7 @@ async function getTicketsForDay(dateString) {
       .sort((a, b) => b.createdAt - a.createdAt);
   }
 
-  await syncRecentSquareOrders();
+  await trySyncRecentSquareOrders("report refresh");
 
   const { data: orders, error } = await supabase
     .from("kds_orders")
@@ -5275,7 +5318,7 @@ async function getDrinkReport(range = "today") {
     return buildDrinkReport(tickets, getRangeStart(range), getRangeEnd(range));
   }
 
-  await syncRecentSquareOrders();
+  await trySyncRecentSquareOrders("report refresh");
 
   const start = getRangeStart(range);
   const end = getRangeEnd(range);
@@ -5793,7 +5836,7 @@ async function getOwnerDrinkRevenueReport(range = "today") {
     };
   }
 
-  await syncRecentSquareOrders();
+  await trySyncRecentSquareOrders("report refresh");
 
   const { data: orders, error } = await supabase
     .from("kds_orders")
@@ -5824,7 +5867,7 @@ async function getOwnerDrinkRevenueReportForDay(dateString = getLocalDateKey()) 
     return buildOwnerDrinkRevenueReport([], range.start, range.end);
   }
 
-  await syncRecentSquareOrders();
+  await trySyncRecentSquareOrders("report refresh");
 
   const { data: orders, error } = await supabase
     .from("kds_orders")
@@ -9101,11 +9144,13 @@ app.get("/api/staff/sop/:file", requireKdsAuth, (req, res) => {
 });
 
 app.post("/api/square-sync", requireKdsAuth, async (req, res) => {
+  const release = squareSyncGate.tryAcquireManual();
+  if (!release) return res.status(409).json({ error: "A Square refresh is already running. Please wait before syncing again." });
   try {
     const backfillOptions = getSquareBackfillOptions(req.body || {});
-    const squareOrders = await fetchSquareOrders(backfillOptions);
-    const squarePayments = await fetchSquarePayments(backfillOptions);
-    const paymentOrders = await fetchSquarePaymentOrders(squarePayments);
+    const squareOrders = await fetchSquareOrders({ ...backfillOptions, strict: true });
+    const squarePayments = await fetchSquarePayments({ ...backfillOptions, strict: true });
+    const paymentOrders = await fetchSquarePaymentOrders(squarePayments, { strict: true, knownOrderIds: squareOrders.map(order => order.id) });
     const employeeNameByOrderId = await buildPaymentEmployeeMap(squarePayments);
     const paidOrderIds = getPaidSquareOrderIds(squarePayments);
     const savedTickets = [];
@@ -9135,6 +9180,7 @@ app.post("/api/square-sync", requireKdsAuth, async (req, res) => {
           continue;
         }
         const ticket = await normalizeSquareOrder(order, employeeNameByOrderId.get(order.id) || null);
+        squareOrderFingerprints.invalidate(order.id);
         const savedTicket = await upsertTicket(ticket, order, {
           refreshCompletedStatus: backfillOptions.lookbackDays > 1,
         });
@@ -9153,14 +9199,20 @@ app.post("/api/square-sync", requireKdsAuth, async (req, res) => {
     }
     summary.finishedAt = new Date().toISOString();
     lastSquareSyncSummary = summary;
-    lastSquareSyncSuccessAt = Date.now();
     if (summary.storageFallback === 0 && summary.failed === 0) {
+      lastSquareSyncSuccessAt = Date.now();
+      lastSquareSyncErrorAt = 0;
+      lastSquareSyncError = "";
       storageFallbackActive = false;
       storageFallbackLastError = "";
+    } else {
+      lastSquareSyncErrorAt = Date.now();
+      lastSquareSyncError = `Manual sync incomplete: ${summary.failed} failed, ${summary.storageFallback} storage fallback`;
     }
 
-    res.json({
-      ok: true,
+    res.status(summary.storageFallback || summary.failed ? 503 : 200).json({
+      ok: !summary.storageFallback && !summary.failed,
+      error: lastSquareSyncError || undefined,
       found: squareOrders.length,
       foundFromPayments: paymentOrders.length,
       saved: savedTickets.length,
@@ -9171,6 +9223,8 @@ app.post("/api/square-sync", requireKdsAuth, async (req, res) => {
   } catch (error) {
     console.error("Error syncing Square orders:", error);
     res.status(500).json({ error: error.message });
+  } finally {
+    release();
   }
 });
 
@@ -9426,7 +9480,8 @@ app.post("/api/square-webhook", async (req, res) => {
             });
           }
           const ticket = await normalizeSquareOrder(order);
-          await upsertTicket(ticket, order);
+          squareOrderFingerprints.invalidate(order.id);
+          await upsertTicket(ticket, order, { skipUnchanged: true });
 
           console.log(`Saved ticket from Square webhook: ${ticket.id}`);
         }
@@ -9570,6 +9625,10 @@ module.exports = {
     isKdsLoginConfigured,
     isOwnerLoginConfigured,
     normalizeSquareOrder,
+    orderFieldsMatch,
+    upsertTicket,
+    getStoredActiveTickets,
+    loadStoredActiveTickets,
     resolveKdsTicketStatus,
     shouldSkipUnpaidOnlineOrder,
     getSuspiciousPickupNameTickets,
