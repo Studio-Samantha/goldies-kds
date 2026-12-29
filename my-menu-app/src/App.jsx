@@ -10,7 +10,7 @@ const OWNER_LOGO_URL = "/goldies-logo-owner.png";
 const POLL_INTERVAL_MS = 3000;
 const THEME_STORAGE_KEY = "goldies-kds-theme";
 const TRAINING_MODE_STORAGE_KEY = "goldies-kds-training-mode";
-const APP_VERSION = "v1.10.30";
+const APP_VERSION = "v1.10.31";
 const RELEASE_NOTES_HIDE_KEY = "goldies-kds-hidden-release-notes-version";
 const CELEBRATION_HIDE_KEY = "goldies-kds-hidden-celebration";
 const OWNER_REPORTS_NOTICE_HIDE_KEY = "goldies-kds-hidden-owner-reports-notice-v2";
@@ -42,6 +42,10 @@ const DAILY_UPDATE_NOTICE = {
     "The screen stays light, with red and blue accents today only.",
 };
 const OWNER_PORTAL_RECENT_CHANGES = [
+  {
+    title: "Order synchronization reliability",
+    body: "Only one automatic Square refresh runs at a time, with a pause after failures. Unchanged orders are not repeatedly rewritten, and ticket screens can read stored orders during a refresh.",
+  },
   {
     title: "Prepared drinks and retail products",
     body:
@@ -194,6 +198,16 @@ const OWNER_PORTAL_RECENT_CHANGES = [
   },
 ];
 const RELEASE_NOTES = [
+  {
+    version: "v1.10.31",
+    date: "December 28, 2026",
+    summary: "Reduced repetitive synchronization and improved ticket loading.",
+    items: [
+      "The kitchen display refreshes stored tickets without waiting for a full Square history refresh.",
+      "One refresh runs at a time, unchanged orders are skipped, and errors wait before retrying.",
+      "Large active ticket lists load in smaller pages rather than a single oversized request.",
+    ],
+  },
   {
     version: "v1.10.30",
     date: "October 23, 2026",
